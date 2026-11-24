@@ -40,11 +40,11 @@
 
 **Ключевое изменение — ленивая генерация моментов прибытий.** В стартовом коде:
 
-```` ```python ````
+python 
 while self.next_arrival[side] <= self.time:
     # ... создание машины ...
     self.next_arrival[side] += self.interval(side) 
-```` ``` ````
+
 ---
 
 Порядок вызовов interval() зависел от плана светофора (машины застревали на красном → время шло → вызовы сдвигались). Поэтому при смене ns_green с 14 на 22 последовательность (born, side, turn) была разной.
@@ -61,7 +61,7 @@ while self.next_arrival[side] <= self.time:
 Добавлен метод save_demand_csv(path) для выгрузки в CSV с колонками born, side, turn.
 Фрагмент журнала (первые 5 строк, SEED=7, ns_green=18, demand_scale=1.10):
 
-```born,side,turn
+born,side,turn
 0.081,N,straight
 0.542,E,left
 0.611,N,left
@@ -109,28 +109,28 @@ while self.next_arrival[side] <= self.time:
 
 3.1. Проверка стартовых тестов (регрессионный щит)
 
-```python3 -m unittest -v test_starter
+python3 -m unittest -v test_starter
 ---
 
 Ожидаемый результат: все 4 теста зелёные (test_conservation_and_reproducibility, test_demand_scale_is_rate_multiplier, test_green_time_parameter_changes_signal, test_gui_and_batch_signals_agree_on_baseline).
 
 3.2. Тест идентичности журналов (пункт 1.3)
 
-```python3 test_task1.py --mode journal
+python3 test_task1.py --mode journal
 ---
 
 Ожидаемый вывод: Совпадает как множества: True, Совпадает после сортировки: True.
 
 3.3. Сравнение дисперсии на 20 парах (пункт 1.4)
 
-```python3 test_task1.py --mode variance --demand-scale 1.10 --horizon 1800 --pairs 20
+python3 test_task1.py --mode variance --demand-scale 1.10 --horizon 1800 --pairs 20
 ---
 
 Ожидаемый вывод: таблица со средним и std разности задержки при общих и независимых потоках, снижение разброса ~11.8%.
 
 3.4. Выгрузка журнала в CSV (пункт 1.2)
 
-```from batch_runs import make_config
+from batch_runs import make_config
 from simulation import Simulation
 cfg = make_config(seed=7, ns_green=18, demand_scale=1.10)
 sim = Simulation(cfg, cfg.INITIAL_CONNECTIONS)
