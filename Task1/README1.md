@@ -40,10 +40,10 @@
 
 **Ключевое изменение — ленивая генерация моментов прибытий.** В стартовом коде:
 
-``python
-while self.next_arrival[side] <= self.time:
-    # ... создание машины ...
-    self.next_arrival[side] += self.interval(side)``
+``python``
+``while self.next_arrival[side] <= self.time:``
+   `` # ... создание машины ...``
+    ``self.next_arrival[side] += self.interval(side)``
 
 Порядок вызовов interval() зависел от плана светофора (машины застревали на красном → время шло → вызовы сдвигались). Поэтому при смене ns_green с 14 на 22 последовательность (born, side, turn) была разной.
 
