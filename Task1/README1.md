@@ -126,7 +126,6 @@ python3 -m unittest -v test_starter
 
 `` from batch_runs import make_config
 from simulation import Simulation
-
 cfg = make_config(seed=7, ns_green=18, demand_scale=1.10)
 sim = Simulation(cfg, cfg.INITIAL_CONNECTIONS)
 for _ in range(int(600 / 0.05)):
