@@ -40,13 +40,13 @@
 
 **Ключевое изменение — ленивая генерация моментов прибытий.** В стартовом коде:
 
-python 
+    python 
 
-while self.next_arrival[side] <= self.time:
+    while self.next_arrival[side] <= self.time:
 
-    # ... создание машины ...
+        # ... создание машины ...
     
-    self.next_arrival[side] += self.interval(side) 
+        self.next_arrival[side] += self.interval(side) 
     
 
 
@@ -64,13 +64,13 @@ while self.next_arrival[side] <= self.time:
 Добавлен метод save_demand_csv(path) для выгрузки в CSV с колонками born, side, turn.
 Фрагмент журнала (первые 5 строк, SEED=7, ns_green=18, demand_scale=1.10):
 
-born,side,turn
-0.081,N,straight
-0.542,E,left
-0.611,N,left
-0.712,S,straight
-1.089,W,straight
----
+    born,side,turn
+    0.081,N,straight
+    0.542,E,left
+    0.611,N,left
+    0.712,S,straight
+    1.089,W,straight
+
 
 Затронутые файлы: simulation.py (атрибут demand_events, запись в step(), метод save_demand_csv).
 
