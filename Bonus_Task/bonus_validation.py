@@ -39,7 +39,10 @@ def main():
     p.add_argument("--quick",action="store_true",help="3 validation seeds for a smoke test")
     p.add_argument("--all-task4-candidates",action="store_true",help="include all plans listed in README4")
     p.add_argument("--bonus",choices=BONUSES,action="append",help="run selected bonus only; repeatable")
-    a=p.parse_args();out=Path(a.out_dir);out.mkdir(parents=True,exist_ok=True)
+    a=p.parse_args()
+    if a.workers < 1:
+        p.error("--workers должен быть не меньше 1")
+    out=Path(a.out_dir);out.mkdir(parents=True,exist_ok=True)
     seeds=VALID_SEEDS[:3] if a.quick else VALID_SEEDS
     plans=dict(PLANS)
     if a.all_task4_candidates:

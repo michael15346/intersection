@@ -128,7 +128,10 @@ def main():
     p.add_argument("--out-dir",default=str(ROOT / "results" / "task5"))
     p.add_argument("--quick",action="store_true",help="smoke run: first 3 train and 3 validation seeds")
     p.add_argument("--workers",type=int,default=1)
-    a=p.parse_args(); out=Path(a.out_dir); out.mkdir(parents=True,exist_ok=True)
+    a=p.parse_args()
+    if a.workers < 1:
+        p.error("--workers должен быть не меньше 1")
+    out=Path(a.out_dir); out.mkdir(parents=True,exist_ok=True)
     train=TRAIN_SEEDS[:3] if a.quick else TRAIN_SEEDS
     valid=VALID_SEEDS[:3] if a.quick else VALID_SEEDS
     for g in range(6,25,2): assert_four_phase_safety(g)

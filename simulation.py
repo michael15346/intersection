@@ -3,6 +3,7 @@ from collections import deque
 from dataclasses import dataclass
 import math
 import random
+from bisect import bisect_left, insort
 
 SIDES = "NESW"
 TURNS = ("left", "straight", "right")
@@ -102,6 +103,38 @@ class Car:
     route: Route | None = None
 
 
+def _segment_intersection(a, b, c, d, eps=1e-8):
+    """Возвращает (u, v, point) для пересечения отрезков либо None."""
+    rx, ry = b[0]-a[0], b[1]-a[1]
+    sx, sy = d[0]-c[0], d[1]-c[1]
+    den = rx*sy-ry*sx
+    if abs(den) < eps:
+        return None
+    qx, qy = c[0]-a[0], c[1]-a[1]
+    u = (qx*sy-qy*sx)/den
+    v = (qx*ry-qy*rx)/den
+    if -eps <= u <= 1+eps and -eps <= v <= 1+eps:
+        return max(0.0, min(1.0, u)), max(0.0, min(1.0, v)), [a[0]+u*rx, a[1]+u*ry]
+    return None
+
+
+def route_intersections(route_a, route_b):
+    """Общие точки двух полилиний: (distance_a, distance_b, xy)."""
+    found=[]
+    for i, (a0,a1) in enumerate(zip(route_a.points, route_a.points[1:])):
+        la=route_a.lengths[i+1]-route_a.lengths[i]
+        for j, (b0,b1) in enumerate(zip(route_b.points, route_b.points[1:])):
+            hit=_segment_intersection(a0,a1,b0,b1)
+            if hit is None:
+                continue
+            u,v,pt=hit
+            da=route_a.lengths[i]+u*la
+            db=route_b.lengths[j]+v*(route_b.lengths[j+1]-route_b.lengths[j])
+            if not any(math.dist(pt, old[2]) < 1.0 for old in found):
+                found.append((da,db,pt))
+    return found
+
+
 class Simulation:
     def __init__(self, config, connections=None):
         if not math.isfinite(config.SPEED) or config.SPEED <= 0:
@@ -134,6 +167,8 @@ class Simulation:
         self.generated = self.completed = self.conflicts = 0
         self.total_delay = self.total_travel = 0.0
         self.contact_pairs = set()
+        self.temporal_contact_pairs = set()
+        self.temporal_conflicts = 0
         self.colliding = set()
         self.history = deque(maxlen=900)
         self.next_sample = 0.0
@@ -153,6 +188,7 @@ class Simulation:
         # Нужны для средней задержки по въездам и 95-го процентиля с правилом отбора.
         self.finished_cars = []
 
+        self._intersection_cache = {}
         self.set_connections(getattr(config, "INITIAL_CONNECTIONS", default_connections()) if connections is None else connections)
         self.signals()
 
@@ -199,9 +235,105 @@ class Simulation:
             v = rotate(0, 1, car.side)
         return p, math.atan2(v[1]-500, v[0]-500)
 
+    def _shared_points(self, route_a, route_b):
+        key = (route_a.key, route_b.key)
+        reverse = (route_b.key, route_a.key)
+        if key in self._intersection_cache:
+            return self._intersection_cache[key]
+        if reverse in self._intersection_cache:
+            return [(b, a, p) for a, b, p in self._intersection_cache[reverse]]
+        value = route_intersections(route_a, route_b)
+        self._intersection_cache[key] = value
+        return value
+
+    def _route_for(self, car):
+        routes = self.available(car)
+        return routes[0] if routes else None
+
+    def _distance_to_route_point(self, car, route_distance):
+        if car.stage == "approach":
+            return max(0.0, STOP-car.s) + route_distance
+        if car.stage == "crossing":
+            # Signed distance: negative means the vehicle has already passed
+            # the common point, which is essential for temporal conflicts.
+            return route_distance-car.s
+        return math.inf
+
+    def _eta_to_route_point(self, car, route_distance):
+        distance = self._distance_to_route_point(car, route_distance)
+        if not math.isfinite(distance):
+            return math.inf
+        if not getattr(self.config, "ACCELERATION_MODE", False):
+            # В базовой модели автомобиль после снятия ограничения движется
+            # с постоянной SPEED, даже если сейчас стоит у стоп-линии.
+            return distance / self.config.SPEED
+        speed = max(car.speed, 1.0)
+        if distance < 0:
+            return distance / speed
+        accel = max(0.1, getattr(self.config, "MAX_ACCELERATION", 3.0))
+        v0 = max(0.0, car.speed)
+        vmax = self.config.SPEED
+        t_to_vmax = max(0.0, (vmax-v0)/accel)
+        d_to_vmax = v0*t_to_vmax + 0.5*accel*t_to_vmax*t_to_vmax
+        if distance <= d_to_vmax:
+            return (-v0 + math.sqrt(v0*v0 + 2*accel*distance))/accel if distance else 0.0
+        return t_to_vmax + (distance-d_to_vmax)/vmax
+
+    def _left_turn_must_yield(self, car):
+        """Б1: левый поворот уступает встречному прямому/правому потоку."""
+        if car.turn != "left" or car.s < STOP-120.0:
+            return False
+        opposing = SIDES[(SIDES.index(car.side)+2) % 4]
+        own_route = self._route_for(car)
+        if own_route is None:
+            return False
+        for other in self.cars:
+            if other is car or other.side != opposing or other.turn not in ("straight", "right"):
+                continue
+            if other.stage == "exit":
+                continue
+            if other.stage == "approach" and other.s < STOP-120.0:
+                continue
+            other_route = self._route_for(other)
+            if other_route is None:
+                continue
+            if other.stage == "approach" and not self.green(other.side, other_route.key[1], other.turn):
+                continue
+            for da, db, _ in self._shared_points(own_route, other_route):
+                eta_own = self._eta_to_route_point(car, da)
+                eta_other = self._eta_to_route_point(other, db)
+                # Уступаем, если встречный автомобиль достигнет общей точки раньше
+                # или практически одновременно (запас 1.0 с).
+                if -1.0 <= eta_other <= eta_own + 1.0:
+                    return True
+        return False
+
+    def _advance(self, car, limit, dt):
+        """Перемещает машину с постоянной скоростью либо с ограниченным разгоном (Б2)."""
+        gap = max(0.0, limit-car.s)
+        if getattr(self.config, "ACCELERATION_MODE", False):
+            accel = max(0.1, float(getattr(self.config, "MAX_ACCELERATION", 3.0)))
+            vmax = self.config.SPEED
+            v0 = max(0.0, min(car.speed, vmax))
+            v1 = min(vmax, v0 + accel*dt)
+            distance = v0*dt + 0.5*accel*dt*dt
+            if distance >= gap:
+                distance = gap
+                v1 = 0.0 if gap <= 1e-9 else min(v1, math.sqrt(max(0.0, v0*v0+2*accel*gap)))
+            car.s += distance
+            car.speed = v1 if distance > 0 else 0.0
+        else:
+            distance = min(self.config.SPEED*dt, gap)
+            car.s += distance
+            car.speed = distance/dt if dt else 0.0
+
     def step(self, dt=0.05):
         self.time += dt
         cfg = self.config
+        entry_blocked = {side: False for side in SIDES}
+        for existing in self.cars:
+            if existing.stage == "approach" and existing.lane == 1 and existing.s < cfg.MIN_GAP:
+                entry_blocked[existing.side] = True
         for side in SIDES:
             while True:
                 self._ensure_arrival(side)
@@ -219,24 +351,59 @@ class Simulation:
                 self.generated += 1
                 self.pending[side].append(Car(self.generated, side, turn, born))
                 self.demand_events.append((born, side, turn))
-            if self.pending[side] and not any(c.side == side and c.stage == "approach" and c.lane == 1 and c.s < cfg.MIN_GAP for c in self.cars):
+            if self.pending[side] and not entry_blocked[side]:
                 car = self.pending[side].popleft()
+                entry_blocked[side] = True
                 if getattr(cfg, "COLLECT_STATS", False):
                     car.delay = self.time - car.born
                 self.cars.append(car)
 
-        for car in sorted(self.cars, key=lambda c: c.s, reverse=True):
+        ordered_cars = sorted(self.cars, key=lambda c: c.s, reverse=True)
+        # Индексы ближайших уже обработанных автомобилей. Поскольку обработка
+        # идёт по убыванию s, последний элемент группы — ближайший впереди.
+        front_approach = {}
+        front_crossing = {}
+        front_exit = {}
+        lane_positions = {}
+        exit_positions = {}
+        for existing in self.cars:
+            if existing.stage == "approach":
+                lane_positions.setdefault((existing.side,existing.lane),[]).append((existing.s,existing.id))
+            elif existing.stage == "exit":
+                exit_positions.setdefault(existing.route.key[2:],[]).append((existing.s,existing.id))
+        for values in lane_positions.values():
+            values.sort()
+        for values in exit_positions.values():
+            values.sort()
+        crossing_entry_busy = {}
+        for existing in self.cars:
+            if existing.stage == "crossing" and existing.s < cfg.MIN_GAP:
+                crossing_entry_busy.setdefault(existing.route.key,set()).add(existing.id)
+        for car in ordered_cars:
             old_s = car.s
+            old_stage = car.stage
+            old_lane = car.lane
             limit = math.inf
             if car.stage == "approach":
                 if not car.chosen and car.s >= CHANGE:
                     candidates = sorted({r.key[1] for r in self.available(car)})
                     if candidates:
-                        queues = {lane: sum(c.side == car.side and c.stage == "approach" and c.lane == lane and c.s >= car.s for c in self.cars if c is not car) for lane in range(3)}
+                        queues = {}
+                        for lane in range(3):
+                            values = lane_positions.get((car.side,lane),[])
+                            idx = bisect_left(values,(car.s,-1))
+                            queues[lane] = max(0,len(values)-idx-(1 if lane == car.lane else 0))
                         lane = cfg.choose_lane(car.side, car.turn, candidates, queues, self.streams["lane"]) if hasattr(cfg, "choose_lane") else candidates[0]
                         if lane not in candidates:
                             raise ValueError("choose_lane вернул недопустимую полосу")
-                        if not any(c is not car and c.stage == "approach" and c.side == car.side and c.lane == lane and abs(c.s-car.s) < cfg.MIN_GAP for c in self.cars):
+                        values = lane_positions.get((car.side,lane),[])
+                        idx = bisect_left(values,(car.s-cfg.MIN_GAP+1e-9,-1))
+                        blocked = False
+                        while idx < len(values) and values[idx][0] < car.s+cfg.MIN_GAP:
+                            if values[idx][1] != car.id:
+                                blocked = True; break
+                            idx += 1
+                        if not blocked:
                             car.lane, car.chosen = lane, True
                     if not car.chosen:
                         limit = CHANGE
@@ -244,38 +411,67 @@ class Simulation:
                     limit = min(limit, CHANGE)
                 routes = self.available(car, car.lane) if car.chosen else []
                 allowed = bool(routes) and self.green(car.side, car.lane, car.turn)
+                if allowed and getattr(cfg, "PROTECTED_LEFT_YIELD", False) and self._left_turn_must_yield(car):
+                    allowed = False
                 limit = min(limit, STOP)
-                for other in self.cars:
-                    if other is not car and other.stage == "approach" and other.side == car.side and other.lane == car.lane and other.s > car.s:
-                        limit = min(limit, other.s - cfg.MIN_GAP)
-                car.s = max(car.s, min(car.s + cfg.SPEED*dt, limit))
+                other = front_approach.get((car.side, car.lane))
+                if other is not None and other.s > car.s:
+                    limit = min(limit, other.s-cfg.MIN_GAP)
+                self._advance(car, limit, dt)
                 if car.s >= STOP and allowed:
-                    free = [r for r in routes if not any(o.stage == "crossing" and o.route.key == r.key and o.s < cfg.MIN_GAP for o in self.cars)]
+                    free = [r for r in routes if not crossing_entry_busy.get(r.key)]
                     if free:
                         car.route = self.streams["route"].choice(free)
                         car.stage, car.s = "crossing", 0.0
+                        crossing_entry_busy.setdefault(car.route.key,set()).add(car.id)
                         old_s = -max(0, STOP-old_s)
             elif car.stage == "crossing":
                 limit = car.route.length
-                for other in self.cars:
-                    if other is car:
-                        continue
-                    if other.stage == "crossing" and other.route.key == car.route.key and other.s > car.s:
-                        limit = min(limit, other.s-cfg.MIN_GAP)
-                    if other.stage == "exit" and other.route.key[2:] == car.route.key[2:]:
-                        limit = min(limit, car.route.length+other.s-cfg.MIN_GAP)
-                car.s = max(car.s, min(car.s+cfg.SPEED*dt, limit))
+                other = front_crossing.get(car.route.key)
+                if other is not None and other.s > car.s:
+                    limit = min(limit, other.s-cfg.MIN_GAP)
+                exits = exit_positions.get(car.route.key[2:],[])
+                if exits:
+                    limit = min(limit, car.route.length+exits[0][0]-cfg.MIN_GAP)
+                self._advance(car, limit, dt)
                 if car.s >= car.route.length:
                     old_s -= car.route.length
+                    crossing_entry_busy.get(car.route.key,set()).discard(car.id)
                     car.stage, car.s = "exit", 0.0
+                elif car.s >= cfg.MIN_GAP:
+                    crossing_entry_busy.get(car.route.key,set()).discard(car.id)
             else:
-                for other in self.cars:
-                    if other is not car and other.stage == "exit" and other.route.key[2:] == car.route.key[2:] and other.s > car.s:
-                        limit = min(limit, other.s-cfg.MIN_GAP)
-                car.s = max(car.s, min(car.s+cfg.SPEED*dt, limit))
-            car.speed = max(0, (car.s-old_s)/dt)
+                other = front_exit.get(car.route.key[2:])
+                if other is not None and other.s > car.s:
+                    limit = min(limit, other.s-cfg.MIN_GAP)
+                self._advance(car, limit, dt)
+            if not getattr(cfg, "ACCELERATION_MODE", False):
+                car.speed = max(0, (car.s-old_s)/dt)
             if getattr(cfg, "COLLECT_STATS", False):
                 car.delay += dt * max(0, 1-car.speed/cfg.SPEED)
+            # Поддерживаем индексы текущих координат: это сохраняет исходную
+            # семантику выбора полосы и ограничений, но убирает повторный полный
+            # просмотр всех машин для каждого автомобиля.
+            if old_stage == "approach":
+                old_values = lane_positions.get((car.side,old_lane),[])
+                old_item = (old_s,car.id)
+                old_idx = bisect_left(old_values,old_item)
+                if old_idx < len(old_values) and old_values[old_idx] == old_item:
+                    old_values.pop(old_idx)
+            elif old_stage == "exit":
+                old_values = exit_positions.get(car.route.key[2:],[])
+                old_item = (old_s,car.id)
+                old_idx = bisect_left(old_values,old_item)
+                if old_idx < len(old_values) and old_values[old_idx] == old_item:
+                    old_values.pop(old_idx)
+            if car.stage == "approach":
+                insort(lane_positions.setdefault((car.side,car.lane),[]),(car.s,car.id))
+                front_approach[(car.side,car.lane)] = car
+            elif car.stage == "crossing":
+                front_crossing[car.route.key] = car
+            elif car.stage == "exit":
+                insort(exit_positions.setdefault(car.route.key[2:],[]),(car.s,car.id))
+                front_exit[car.route.key[2:]] = car
 
         # ИЗМЕНЕНО (Задание 2.1): накопление ожидания на каждом шаге dt.
         # Ждущими считаем машины в схеме со скоростью < 1 и все машины в pending.
@@ -297,15 +493,30 @@ class Simulation:
                     # ИЗМЕНЕНО (Задание 2.2/2.3): фиксируем born, side, delay уехавшей машины.
                     self.finished_cars.append((car.born, car.side, car.delay))
                 self.cars.remove(car)
-        crossing = [(c, self.position(c)[0]) for c in self.cars if c.stage == "crossing"] if getattr(cfg, "COUNT_CONFLICTS", False) else []
-        pairs = set()
-        for i, (a, p) in enumerate(crossing):
-            for b, q in crossing[i+1:]:
-                if math.dist(p, q) < 15:
-                    pairs.add(tuple(sorted((a.id, b.id))))
-        self.conflicts += len(pairs-self.contact_pairs)
-        self.contact_pairs = pairs
-        self.colliding = {i for pair in pairs for i in pair}
+        crossing = [c for c in self.cars if c.stage == "crossing"] if getattr(cfg, "COUNT_CONFLICTS", False) else []
+        legacy_pairs, temporal_pairs = set(), set()
+        if crossing:
+            positions = [(c, self.position(c)[0]) for c in crossing]
+            if not getattr(cfg, "TEMPORAL_CONFLICTS", False) or getattr(cfg, "AUDIT_TEMPORAL_CONFLICTS", False):
+                for i, (a, p) in enumerate(positions):
+                    for b, q in positions[i+1:]:
+                        if math.dist(p, q) < 15:
+                            legacy_pairs.add(tuple(sorted((a.id, b.id))))
+            if getattr(cfg, "TEMPORAL_CONFLICTS", False) or getattr(cfg, "AUDIT_TEMPORAL_CONFLICTS", False):
+                for i, a in enumerate(crossing):
+                    for b in crossing[i+1:]:
+                        for da, db, _ in self._shared_points(a.route, b.route):
+                            eta_a = self._eta_to_route_point(a, da)
+                            eta_b = self._eta_to_route_point(b, db)
+                            if abs(eta_a-eta_b) <= getattr(cfg, "CONFLICT_TIME_WINDOW", 1.0):
+                                temporal_pairs.add(tuple(sorted((a.id, b.id))))
+                                break
+        self.temporal_conflicts += len(temporal_pairs-self.temporal_contact_pairs)
+        self.temporal_contact_pairs = temporal_pairs
+        selected_pairs = temporal_pairs if getattr(cfg, "TEMPORAL_CONFLICTS", False) else legacy_pairs
+        self.conflicts += len(selected_pairs-self.contact_pairs)
+        self.contact_pairs = selected_pairs
+        self.colliding = {i for pair in selected_pairs for i in pair}
         if getattr(cfg, "COLLECT_STATS", False) and self.time >= self.next_sample:
             self.history.append({"t": round(self.time, 1), **self.metrics()})
             # ИЗМЕНЕНО (Задание 2.2): раз в секунду снимаем сэмпл очередей по въездам.
