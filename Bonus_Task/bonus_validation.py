@@ -9,7 +9,7 @@ from Task5.task5_experiment import (VALID_SEEDS, SECONDS, WARMUP, P95_WINDOW, me
                               stats, write_csv)
 from batch_runs import make_config
 
-PLANS = {"best_grid_30_14":(30,14), "base_42_18":(42,18)}
+from experiments import BASE, rank, read
 BONUSES = ("B1","B2","B3")
 
 def _run(args):
@@ -34,26 +34,35 @@ def _job(args):
 
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument("--out-dir",default=str(ROOT / "results" / "bonuses"))
+    p.add_argument("--out-dir",default=str(ROOT / "results" / "revised" / "bonuses"))
     p.add_argument("--workers",type=int,default=1)
     p.add_argument("--quick",action="store_true",help="3 validation seeds for a smoke test")
-    p.add_argument("--all-task4-candidates",action="store_true",help="include all plans listed in README4")
+    p.add_argument("--all-task4-candidates",action="store_true",help="all four validation plans are included by default")
     p.add_argument("--bonus",choices=BONUSES,action="append",help="run selected bonus only; repeatable")
     a=p.parse_args()
     if a.workers < 1:
         p.error("--workers должен быть не меньше 1")
     out=Path(a.out_dir);out.mkdir(parents=True,exist_ok=True)
     seeds=VALID_SEEDS[:3] if a.quick else VALID_SEEDS
-    plans=dict(PLANS)
-    if a.all_task4_candidates:
-        plans.update({"optuna_24_6":(24,6),"optuna_58_30":(58,30),
-                      "optuna_51_26":(51,26),"optuna_51_31":(51,31)})
-    selected_bonuses=a.bonus or list(BONUSES)
-    jobs=[(b,label,plan,seed,modified) for b in selected_bonuses for label,plan in plans.items()
-          for seed in seeds for modified in (False,True)]
-    if a.workers>1:
-        with ProcessPoolExecutor(max_workers=a.workers) as pool: rows=list(pool.map(_job,jobs))
-    else: rows=[_job(x) for x in jobs]
+    candidates = [BASE]+rank(read('grid.csv'))[:3]
+    plans = {f"{c}/{ns}":(c,ns) for c,ns in candidates}
+    selected_bonuses = list(dict.fromkeys(a.bonus or ['B1','B3']))
+    jobs = [(b,label,plan,seed,True) for b in selected_bonuses
+            for label,plan in plans.items() for seed in seeds]
+    baseline = {(int(r['cycle']),int(r['ns']),int(r['seed'])):r for r in read('validation.csv')}
+    with ProcessPoolExecutor(max_workers=a.workers) as pool:
+        changes = list(pool.map(_job,jobs))
+    rows = []
+    for mod in changes:
+        plan = plans[mod['plan']]
+        source = baseline[(*plan,mod['seed'])]
+        base = {k:float(source[k]) if k in source and k!='seed' else v for k,v in mod.items()}
+        base['modified'] = 0
+        # Б3 меняет только счётчик, поэтому траектории совпадают.
+        if mod['bonus']=='B3':
+            assert all(abs(base[k]-mod[k])<1e-8 for k in ('D','P95','U'))
+            base['K_temporal'],base['J_temporal'] = mod['K_temporal'],mod['J_temporal']
+        rows.extend([base,mod])
     # Add paired differences; ordering is deterministic: baseline then modified per seed.
     lookup={(r["bonus"],r["plan"],r["seed"],r["modified"]):r for r in rows}
     paired=[]

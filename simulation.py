@@ -171,7 +171,7 @@ class Simulation:
         self.temporal_conflicts = 0
         self.colliding = set()
         self.history = deque(maxlen=900)
-        self.next_sample = 0.0
+        self.next_sample = 1.0
 
         # ИЗМЕНЕНО (Задание 2.1): накопленная задержка за весь прогон, машино-секунды.
         # Ожидание = скорость < 1 в схеме ИЛИ машина ещё в pending (не въехала).
@@ -179,9 +179,9 @@ class Simulation:
         # ИЗМЕНЕНО (Задание 2.1): то же в разбивке по четырём въездам.
         self.cumulative_delay_by_side = {s: 0.0 for s in SIDES}
 
-        # ИЗМЕНЕНО (Задание 2.2): сэмплы очередей по въездам с шагом 1 модельная секунда.
-        # Хранят (t, {side: длина_очереди}); по ним постфактум ТОЧНО считаются
-        # накопленная задержка, средняя и максимальная очередь на любом [W, T].
+        # Секундные точки нужны только для графика. Для интеграла сохраняем каждый шаг.
+        self.queue_steps = []
+        self.finish_times = []
         self.queue_samples = []
 
         # ИЗМЕНЕНО (Задание 2.2/2.3): кортежи (born, side, delay) завершивших поездку.
@@ -202,6 +202,15 @@ class Simulation:
             raise ValueError(f"Интервал {side} должен быть конечным и > 0")
         interval = max(0.05, interval)
         last_time = self.arrival_times[side][-1] if self.arrival_times[side] else 0.0
+        # Интегрируем интенсивность через обе границы пика.
+        peak = getattr(self.config, "PEAK", None)
+        if peak and side == peak[0]:
+            _, start, end, factor = peak
+            if not (0 <= start < end and factor > 0):
+                raise ValueError("Некорректный интервал пика")
+            before = max(0., start - last_time)
+            inside = max(0., end - max(start, last_time))
+            interval -= min(max(interval - before, 0.), inside * factor) * (1 - 1 / factor)
         self.arrival_times[side].append(last_time + interval)
 
     def interval(self, side):
@@ -213,15 +222,19 @@ class Simulation:
     def set_connections(self, connections):
         self.connections = validate_connections(connections)
         self.routes = {tuple(c): Route(c) for c in self.connections}
+        # Порядок маршрутов совпадает с прежним обходом словаря.
+        self.route_index = {}
+        for key, route in self.routes.items():
+            for lane in (None,key[1]):
+                self.route_index.setdefault((key[0],key[2],lane), []).append(route)
+        self.targets = {(s,t):destination(s,t) for s in SIDES for t in TURNS}
 
     def green(self, side, lane, turn):
         signal = getattr(self.config, "green", None)
         return True if signal is None else bool(signal(side, lane, turn, self.time))
 
     def available(self, car, lane=None):
-        return [r for key, r in self.routes.items() if key[0] == car.side
-                and key[2] == destination(car.side, car.turn)
-                and (lane is None or key[1] == lane)]
+        return self.route_index.get((car.side,self.targets[car.side,car.turn],lane), [])
 
     def position(self, car):
         if car.stage == "crossing":
@@ -328,7 +341,10 @@ class Simulation:
             car.speed = distance/dt if dt else 0.0
 
     def step(self, dt=0.05):
-        self.time += dt
+        self.time = round(self.time + dt, 10)
+        controller = getattr(self.config, "CONTROLLER", None)
+        if controller is not None:
+            controller.update(self.time, self.cars)
         cfg = self.config
         entry_blocked = {side: False for side in SIDES}
         for existing in self.cars:
@@ -475,14 +491,15 @@ class Simulation:
 
         # ИЗМЕНЕНО (Задание 2.1): накопление ожидания на каждом шаге dt.
         # Ждущими считаем машины в схеме со скоростью < 1 и все машины в pending.
-        waiting_cars = sum(1 for car in self.cars if car.speed < 1.0)
-        pending_cars = sum(len(q) for q in self.pending.values())
-        self.cumulative_delay += (waiting_cars + pending_cars) * dt
-        # ИЗМЕНЕНО (Задание 2.1): то же посекундно в разбивке по въездам.
+        q = {side: len(self.pending[side]) for side in SIDES}
+        for car in self.cars:
+            if car.speed < 1:
+                q[car.side] += 1
+        self.cumulative_delay += sum(q.values()) * dt
         for side in SIDES:
-            waiting = sum(1 for car in self.cars if car.side == side and car.speed < 1.0)
-            pending = len(self.pending[side])
-            self.cumulative_delay_by_side[side] += (waiting + pending) * dt
+            self.cumulative_delay_by_side[side] += q[side] * dt
+        if getattr(cfg, "COLLECT_STATS", False):
+            self.queue_steps.append((self.time, dt, q))
 
         for car in self.cars[:]:
             if car.stage == "exit" and car.s >= EXIT_LENGTH:
@@ -491,6 +508,7 @@ class Simulation:
                     self.total_delay += car.delay
                     self.total_travel += self.time-car.born
                     # ИЗМЕНЕНО (Задание 2.2/2.3): фиксируем born, side, delay уехавшей машины.
+                    self.finish_times.append(self.time)
                     self.finished_cars.append((car.born, car.side, car.delay))
                 self.cars.remove(car)
         crossing = [c for c in self.cars if c.stage == "crossing"] if getattr(cfg, "COUNT_CONFLICTS", False) else []
@@ -499,8 +517,8 @@ class Simulation:
             positions = [(c, self.position(c)[0]) for c in crossing]
             if not getattr(cfg, "TEMPORAL_CONFLICTS", False) or getattr(cfg, "AUDIT_TEMPORAL_CONFLICTS", False):
                 for i, (a, p) in enumerate(positions):
-                    for b, q in positions[i+1:]:
-                        if math.dist(p, q) < 15:
+                    for b, point_b in positions[i+1:]:
+                        if math.dist(p, point_b) < 15:
                             legacy_pairs.add(tuple(sorted((a.id, b.id))))
             if getattr(cfg, "TEMPORAL_CONFLICTS", False) or getattr(cfg, "AUDIT_TEMPORAL_CONFLICTS", False):
                 for i, a in enumerate(crossing):
@@ -520,11 +538,9 @@ class Simulation:
         if getattr(cfg, "COLLECT_STATS", False) and self.time >= self.next_sample:
             self.history.append({"t": round(self.time, 1), **self.metrics()})
             # ИЗМЕНЕНО (Задание 2.2): раз в секунду снимаем сэмпл очередей по въездам.
-            # Именно из этих сэмплов detailed_metrics() точно считает показатели на [W, T].
-            self.queue_samples.append((round(self.time, 1),
-                                       {s: (sum(1 for c in self.cars if c.side == s and c.speed < 1.0)
-                                            + len(self.pending[s])) for s in SIDES}))
-            self.next_sample = self.time + 1
+            # Эти точки нужны для графика. Интеграл использует queue_steps.
+            self.queue_samples.append((round(self.time, 1), self.queue_steps[-1][2]))
+            self.next_sample += 1
 
     def metrics(self):
         pending = sum(map(len, self.pending.values()))
@@ -536,31 +552,34 @@ class Simulation:
                 "travel": round(self.total_travel / self.completed, 2) if self.completed else 0,
                 "flow": round(self.completed * 3600 / self.time, 1) if self.time else 0}
 
-    # ИЗМЕНЕНО (Задание 2): новый метод итоговых показателей на интервале [W, T].
-    # В версии Задания 1 его не было. Правила:
-    #   - накопленная задержка и очереди считаются по queue_samples на [W, T];
-    #   - средняя задержка по въезду — по машинам с born в [W, T];
-    #   - 95-й процентиль — по машинам с born в [W, T - p95_window].
     def detailed_metrics(self, warmup=0.0, end=None, p95_window=300.0):
-        """Показатели качества на интервале наблюдения [warmup, end]."""
-        if end is None:
-            end = self.time
-        duration = max(0.0, end - warmup)
-        rows = [(t, q) for (t, q) in self.queue_samples if warmup <= t <= end]
-
-        cum_by_side = {s: float(sum(q[s] for _, q in rows)) for s in SIDES}
+        """Очередь в конце шага представляет интервал (t-dt,t]."""
+        end = self.time if end is None else end
+        if not 0 <= warmup < end <= self.time + 1e-7:
+            raise ValueError("Требуется 0 <= W < T <= время симуляции")
+        duration = end - warmup
+        cum_by_side = dict.fromkeys(SIDES, 0.)
+        max_queue_by_side = dict.fromkeys(SIDES, 0)
+        max_total = 0
+        for t, dt, q in self.queue_steps:
+            weight = min(t, end) - max(t - dt, warmup)
+            if weight < 1e-9:
+                continue
+            max_total = max(max_total, sum(q.values()))
+            for side in SIDES:
+                cum_by_side[side] += weight * q[side]
+                max_queue_by_side[side] = max(max_queue_by_side[side], q[side])
         cum_total = sum(cum_by_side.values())
-        avg_queue_by_side = {s: (cum_by_side[s] / duration if duration > 0 else 0.0) for s in SIDES}
-        max_queue_by_side = {s: max((q[s] for _, q in rows), default=0) for s in SIDES}
-
+        avg_queue_by_side = {s: cum_by_side[s] / duration for s in SIDES}
+        finished = [car for car, t in zip(self.finished_cars, self.finish_times) if t <= end]
         delays_by_side = {s: [] for s in SIDES}
-        for born, side, delay in self.finished_cars:
+        for born, side, delay in finished:
             if warmup <= born <= end:
                 delays_by_side[side].append(delay)
         avg_delay_by_side = {s: (sum(v) / len(v) if v else 0.0) for s, v in delays_by_side.items()}
 
         p95_end = end - p95_window
-        sample = sorted(d for (born, side, d) in self.finished_cars if warmup <= born <= p95_end)
+        sample = sorted(d for (born, side, d) in finished if warmup <= born <= p95_end)
         p95 = 0.0
         if sample:
             idx = max(0, min(int(math.ceil(0.95 * len(sample))) - 1, len(sample) - 1))
@@ -574,8 +593,9 @@ class Simulation:
             "avg_delay_by_side": {s: round(avg_delay_by_side[s], 2) for s in SIDES},
             "p95_delay": round(p95, 2),
             "p95_sample_size": len(sample),
-            "completed": self.completed,
-            "generated": self.generated,
+            "max_queue": max_total,
+            "completed": sum(warmup < t <= end for t in self.finish_times),
+            "generated": sum(warmup < t <= end for t, _, _ in self.demand_events),
         }
 
     def signals(self):

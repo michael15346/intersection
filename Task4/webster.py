@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import scenario
 from batch_runs import DT
-from objective import (
+from Task4.objective import (
     CYCLE_BOUNDS,
     DEMAND_SCALE,
     MIN_GREEN,
@@ -140,7 +140,8 @@ def webster_plan_cycle(
     connections=None,
     cycle_bounds: tuple[int, int] = CYCLE_BOUNDS,
     min_green: int = MIN_GREEN,
-) -> int:
+    details: bool = False,
+):
     """Compute Webster's optimal cycle C_0 = (1.5 L + 5) / (1 - Y) and green splits."""
     demand = estimate_demand(demand_scale=demand_scale, connections=connections)
     dynamics = model_traffic_dynamics(
@@ -185,4 +186,4 @@ def webster_plan_cycle(
         rounded = round(raw_cycle)
         target_cycle = max(min_feasible_cycle, min(hi_c, rounded))
 
-    return target_cycle
+    return (target_cycle, L, Y, s, raw_cycle if not oversaturated else math.inf) if details else target_cycle

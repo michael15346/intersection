@@ -50,9 +50,9 @@ CYCLE_BOUNDS = (24, 180)      # как в batch_runs.py
 INFEASIBLE = 1e4              # штраф за недопустимый план (+1e3 за каждую секунду нарушения)
 
 DEMAND_SCALE = 1.10           # как в test_task1 / test_task2
-SECONDS, WARMUP, P95_WINDOW = 1800, 300, 300.0
-TRAIN_SEEDS = tuple(range(1, 20))
-VALID_SEEDS = tuple(range(100, 120))
+SECONDS, WARMUP, P95_WINDOW = 1800, 717, 300.0
+TRAIN_SEEDS = tuple(range(1, 3))
+VALID_SEEDS = tuple(range(100, 105))
 
 
 def getNSPartPlan(cycle : int, ns_part : float):

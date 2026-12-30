@@ -10,10 +10,7 @@ import scenario
 from batch_runs import DT, ci95, make_config
 from simulation import Simulation
 
-TRAIN_SEEDS = tuple(range(1, 20))
-VALID_SEEDS = tuple(range(100, 120))
-SECONDS, WARMUP, P95_WINDOW = 1800, 300, 300.0
-DEMAND_SCALE = 1.10
+from Task4.objective import TRAIN_SEEDS, VALID_SEEDS, SECONDS, WARMUP, P95_WINDOW, DEMAND_SCALE
 CLEARANCE = scenario.CLEARANCE
 
 
@@ -125,20 +122,28 @@ def write_csv(path, rows):
 
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument("--out-dir",default=str(ROOT / "results" / "task5"))
-    p.add_argument("--quick",action="store_true",help="smoke run: first 3 train and 3 validation seeds")
+    p.add_argument("--out-dir",default=str(ROOT / "results" / "revised" / "task5"))
+    p.add_argument("--quick",action="store_true",help="smoke run: first training seed and two validation seeds")
     p.add_argument("--workers",type=int,default=1)
     a=p.parse_args()
     if a.workers < 1:
         p.error("--workers должен быть не меньше 1")
     out=Path(a.out_dir); out.mkdir(parents=True,exist_ok=True)
-    train=TRAIN_SEEDS[:3] if a.quick else TRAIN_SEEDS
-    valid=VALID_SEEDS[:3] if a.quick else VALID_SEEDS
-    for g in range(6,25,2): assert_four_phase_safety(g)
+    train=TRAIN_SEEDS[:1] if a.quick else TRAIN_SEEDS
+    valid=VALID_SEEDS[:2] if a.quick else VALID_SEEDS
+    for g in range(6,13,2): assert_four_phase_safety(g)
     print("Проверка безопасности четырёх фаз: пройдена")
-    search=[]; search_runs={}
-    for g in range(6,25,2):
-        rows=evaluate_four(g,train,a.workers); search_runs[g]=rows
+    from experiments import read, rank
+    training = read("grid.csv")
+    plan = rank(training)[0]
+    description = f"{plan[0]}/{plan[1]}"
+    search=[]
+    jobs = [(g,seed) for g in range(6,13,2) for seed in train]
+    search_runs = {g:[] for g,_ in jobs}
+    for (g,seed),row in zip(jobs,_map_jobs(_four_job,jobs,a.workers)):
+        search_runs[g].append(row)
+    for g in range(6,13,2):
+        rows=search_runs[g]
         m,sd,ci=ci95([r["J"] for r in rows])
         search.append({"green_per_phase":g,"cycle":4*(g+CLEARANCE),"J_mean":m,"J_std":sd,"J_ci95":ci,
                        "D_mean":statistics.fmean(r["D"] for r in rows),
@@ -148,14 +153,18 @@ def main():
         print(f"green={g:2d}: J={m:.3f} ± {ci:.3f}")
     best=min(search,key=lambda r:r["J_mean"])
     write_csv(out/"task5_train_search.csv",search)
-    # Two-phase baseline is the exhaustive-grid optimum recorded in README4.
-    base_train=evaluate_two((30,14),train,a.workers)
+    def reuse(data, seeds):
+        found = [{k:float(r[k]) if k != 'seed' else int(r[k]) for k in best_train[0]}
+                 for r in data if (int(r['cycle']),int(r['ns']))==plan and int(r['seed']) in seeds]
+        assert [r['seed'] for r in found] == list(seeds)
+        return found
     best_train=search_runs[best["green_per_phase"]]
-    base_valid=evaluate_two((30,14),valid,a.workers)
+    base_train=reuse(training,train)
+    base_valid=reuse(read('validation.csv'),valid)
     best_valid=evaluate_four(best["green_per_phase"],valid,a.workers)
     rows=[]
-    for phase,vals in (("two_phase_30_14_train",base_train),("four_phase_train",best_train),
-                       ("two_phase_30_14_valid",base_valid),("four_phase_valid",best_valid)):
+    for phase,vals in (("two_phase_train",base_train),("four_phase_train",best_train),
+                       ("two_phase_valid",base_valid),("four_phase_valid",best_valid)):
         for r in vals: rows.append({"scenario":phase,**r})
     write_csv(out/"task5_paired_runs.csv",rows)
     paired=[]
@@ -172,8 +181,8 @@ def main():
                            "delta_J_four_minus_two":f["J"]-b["J"]})
     write_csv(out/"task5_paired_differences.csv",paired)
     summary=[]
-    for name,vals in (("2-phase 30/14 TRAIN",base_train),(f"4-phase g={best['green_per_phase']} TRAIN",best_train),
-                      ("2-phase 30/14 VALID",base_valid),(f"4-phase g={best['green_per_phase']} VALID",best_valid)):
+    for name,vals in ((f"2-phase {description} TRAIN",base_train),(f"4-phase g={best['green_per_phase']} TRAIN",best_train),
+                      (f"2-phase {description} VALID",base_valid),(f"4-phase g={best['green_per_phase']} VALID",best_valid)):
         summary.append({"scenario":name,**stats(vals,"x")})
     write_csv(out/"task5_summary.csv",summary)
     print(f"Лучший 4-фазный план TRAIN: g={best['green_per_phase']}; J={best['J_mean']:.3f} ± {best['J_ci95']:.3f}")

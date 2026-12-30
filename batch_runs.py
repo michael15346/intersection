@@ -48,12 +48,14 @@ def required_n(s, h_target, n_cap=10_000_000):
     """Наименьшее n, при котором полуширина 95% ДИ t_{n-1}·s/√n ≤ h_target."""
     if s <= 0 or h_target <= 0:
         return 2
-    n = 2
-    while t95(n - 1) * s / math.sqrt(n) > h_target:
-        if n >= n_cap:
-            break
-        n = max(n + 1, math.ceil(n * 1.3))
-    return n
+    lo, hi = 2, n_cap
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if t95(mid - 1) * s / math.sqrt(mid) <= h_target:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
 
 def make_config(seed, ns_green=None, cycle=None, demand_scale=1.0):
     config = SimpleNamespace(
@@ -77,12 +79,18 @@ def make_config(seed, ns_green=None, cycle=None, demand_scale=1.0):
 def run_one(seed, seconds, warmup, ns_green=None, cycle=None, demand_scale=1.0):
     config = make_config(seed, ns_green, cycle, demand_scale)
     sim = Simulation(config, config.INITIAL_CONNECTIONS)
-    n_steps = int(round(seconds / DT))
-    for _ in range(n_steps):
+    if not 0 <= warmup < seconds:
+        raise ValueError("Требуется 0 <= W < T")
+    for _ in range(round(warmup / DT)):
+        sim.step(DT)
+    before = sim.metrics()
+    for _ in range(round((seconds - warmup) / DT)):
         sim.step(DT)
 
     m = sim.detailed_metrics(warmup=warmup, end=seconds)
-    whole = sim.metrics()
+    start = before["generated"] - before["completed"]
+    observed = seconds - warmup
+    cohort = [d for born, _, d in sim.finished_cars if warmup <= born <= seconds]
 
     row = {
         "seed": seed,
@@ -93,22 +101,24 @@ def run_one(seed, seconds, warmup, ns_green=None, cycle=None, demand_scale=1.0):
         "ns_green": config.NS_GREEN,
         "ew_green": config.EW_GREEN,
         "demand_scale": demand_scale,
-        "generated": whole["generated"],
-        "completed": whole["completed"],
-        "remaining": whole["generated"] - whole["completed"],
+        "generated": m["generated"],
+        "completed": m["completed"],
+        "initial_stock": start,
+        "delay_all_sec": m["cumulative_delay"] / max(1,m["generated"]),
+        "remaining": start + m["generated"] - m["completed"],
         "cumulative_delay": m["cumulative_delay"],
-        "delay_completed_sec": whole["delay"],
+        "delay_completed_sec": statistics.fmean(cohort) if cohort else 0.0,
         "p95_delay": m["p95_delay"],
-        "conflicts": whole["conflicts"],
-        "flow_completed_per_hour": whole["flow"],
+        "conflicts": sim.conflicts - before["conflicts"],
+        "flow_completed_per_hour": m["completed"] * 3600 / observed,
     }
     for side in "NESW":
         row[f"avg_queue_{side}"] = m["avg_queue_by_side"][side]
         row[f"max_queue_{side}"] = m["max_queue_by_side"][side]
 
-    rows = [r for r in sim.history if r["t"] >= warmup]
-    row["mean_queue_after_warmup"] = round(statistics.mean([r["queue"] for r in rows]), 2) if rows else float("nan")
-    row["max_queue_after_warmup"] = max((r["queue"] for r in rows), default=0)
+        row[f"avg_delay_{side}"] = m["avg_delay_by_side"][side]
+    row["mean_queue_after_warmup"] = m["cumulative_delay"] / observed
+    row["max_queue_after_warmup"] = m["max_queue"]
     return row
 
 def main():
@@ -155,6 +165,7 @@ def main():
         summary.append({"metric": col, "n": len(vals),
                         "mean": round(mean, 3), "std": round(std, 3),
                         "ci95_halfwidth": round(half, 3)})
+    a.summary_out.parent.mkdir(parents=True, exist_ok=True)
     with a.summary_out.open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=list(summary[0]))
         writer.writeheader()
